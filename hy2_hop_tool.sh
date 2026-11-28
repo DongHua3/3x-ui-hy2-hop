@@ -234,6 +234,8 @@ def detect_network_state():
         "v6_addrs": [],
         "v6_default_route": False,
         "bindv6only": read_sysctl("/proc/sys/net/ipv6/bindv6only", "0"),
+        "conntrack_max": read_sysctl("/proc/sys/net/netfilter/nf_conntrack_max", ""),
+        "conntrack_count": read_sysctl("/proc/sys/net/netfilter/nf_conntrack_count", ""),
         "conntrack_udp_timeout": read_sysctl("/proc/sys/net/netfilter/nf_conntrack_udp_timeout", "?"),
         "conntrack_udp_stream_timeout": read_sysctl("/proc/sys/net/netfilter/nf_conntrack_udp_timeout_stream", "?"),
         "ip_local_port_range": read_sysctl("/proc/sys/net/ipv4/ip_local_port_range", "32768 60999"),
@@ -663,13 +665,13 @@ def inspect_iptables_state(net_state):
 
 def build_client_snippets(ib):
     hop_ports = ib["hop_ports"] or "47000-50000"
-    hop_int = ib["hop_interval"] or "15-20"
+    hop_int = ib["hop_interval"] or "30"
     # Normalize minimum interval >= 5 for Xray
     try:
         first_num = int(str(hop_int).split("-")[0].strip())
     except Exception:
-        first_num = 15
-    safe_xray_int = hop_int if first_num >= 5 else "15-20"
+        first_num = 30
+    safe_xray_int = hop_int if first_num >= 5 else "30"
     sing_int = f"{max(first_num, 5)}s"
 
     # Build complete client FinalMask preserving salamander & quicParams; udphop MUST be last!
@@ -821,6 +823,20 @@ def run_audit():
     if ipt["v6_prerouting_hooked"] and cfg_hy2 and not any(ib.get("listen_v6_actual") for ib in cfg_hy2):
         blockers.append("[BLOCKER] 检测到当前系统已挂接 IPv6 PREROUTING NAT 转发，但 Xray 根本未监听 IPv6，这会造成 IPv6 流量黑洞！")
 
+    # Check nf_conntrack capacity (NAT port hopping activates conntrack; small-RAM default 6144 overflows easily)
+    ct_max_raw = str(net.get("conntrack_max") or "")
+    ct_cnt_raw = str(net.get("conntrack_count") or "")
+    if ct_max_raw.isdigit():
+        ct_max_val = int(ct_max_raw)
+        if ct_max_val < 32768:
+            findings.append(
+                f"警告: 当前内核 nf_conntrack_max={ct_max_val} 偏低（开启 NAT 端口跳跃后高并发易出现 table full 丢包，建议调大至 65536 或运行 bbr-v3-pro 调优）"
+            )
+        if ct_cnt_raw.isdigit() and ct_max_val > 0 and int(ct_cnt_raw) * 100 >= ct_max_val * 75:
+            findings.append(
+                f"警告: 当前 nf_conntrack 连接追踪表使用率过高 ({ct_cnt_raw}/{ct_max_val})，接近饱和易丢包"
+            )
+
     return {
         "network": net,
         "xui": xui,
@@ -850,6 +866,13 @@ def print_audit_report(report):
     print(f"全局 IPv6     : {', '.join(a['ip'] for a in net['v6_addrs']) or '无'} (默认路由={'有' if net['v6_default_route'] else '无'})")
     print(f"防火墙后端    : {net['iptables_ver'] or '未检测到 iptables'} | ip6table_nat={'可用' if net['ip6tables_nat_ok'] else '不可用/未检测'}")
     print(f"持久化服务    : {SERVICE_NAME} (enabled={ipt['service_enabled']}, active={ipt['service_active']})")
+    ct_max = str(net.get("conntrack_max") or "")
+    ct_cnt = str(net.get("conntrack_count") or "0")
+    if ct_max.isdigit():
+        ct_line = f"{ct_cnt} / {ct_max} (UDP超时={net['conntrack_udp_timeout']}s/{net['conntrack_udp_stream_timeout']}s)"
+    else:
+        ct_line = "未激活（尚未加载 nf_conntrack）"
+    print(f"Conntrack 状态: {ct_line}")
 
     if report["config_error"]:
         print(f"\n[!] 配置读取异常: {report['config_error']}")
@@ -893,9 +916,9 @@ def print_audit_report(report):
     for idx, ib in enumerate(report["hy2_inbounds"], 1):
         print(f"\n--- 客户端适配指引 (对应入站 #{idx} 端口 {ib['port']}) ---")
         print("  * PC 端 (v2rayN): 默认 Hysteria2 走 sing-box 内核；由于 3x-ui 通用链接不带跳跃间隔，")
-        print(f"    更新订阅后需在节点中手动补填间隔（如 {ib['hop_interval'] or '20-30'} 或单值 25）并复制到独立分组保存。")
+        print(f"    更新订阅后需在节点中手动补填间隔（如 {ib['hop_interval'] or '30-60'} 或单值 60）并复制到独立分组保存。")
         print("  * 手机端 (v2rayNG / SFA / NekoBox): v2rayNG 2.3.8–2.3.15 存在跳跃不生效问题，建议升级 >= 2.4.0，")
-        print("    或改用 SFA / NekoBox（端口范围用冒号 47000:50000，间隔带单位如 25s）。")
+        print("    或改用 SFA / NekoBox（端口范围用冒号 47000:50000，间隔带单位如 30s 或 60s）。")
     print("=" * 72 + "\n")
 
 
@@ -1075,6 +1098,7 @@ def build_nat_plan(report, main_port, hop_ports_str, force_v6=None):
         "ranges_colon_csv": ranges_colon_csv,
         "use_addrtype_v4": net["xt_addrtype_v4_ok"],
         "use_addrtype_v6": net["xt_addrtype_v6_ok"],
+        "conntrack_max": str(net.get("conntrack_max") or ""),
     }
     return plan
 
@@ -1145,6 +1169,9 @@ def apply_nat_plan(plan, dry_run=False):
     print("[重要提醒]")
     print("  1. 请确保云厂商安全组（如 AWS/阿里云/GCP）已分别放行 IPv4 与 IPv6 的 UDP " + plan["ranges_dash"] + "。")
     print("  2. 若你在配置前刚刚测试过跳跃端口，内核 nf_conntrack 可能保留旧连接粘滞状态（默认约 30~120 秒），请断开重连客户端（更换本地源端口）后再测。")
+    ct_max = str(plan.get("conntrack_max") or "")
+    if ct_max.isdigit() and int(ct_max) < 32768:
+        print(f"  3. 检测到当前内核 nf_conntrack_max={ct_max} 偏低，高并发下易触发 table full 丢包，建议调大至 65536（或配合 bbr-v3-pro 调优）。")
     return True
 
 
